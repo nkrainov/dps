@@ -1,4 +1,5 @@
-(ns task-c4)
+(ns task-c4
+  (:gen-class))
 
 (declare supply-msg)
 (declare notify-msg)
@@ -6,20 +7,20 @@
 (defn storage
   "Creates a new storage
    ware - a name of ware to store (string)
-   notify-step - amount of stored items required for logger to react. 0 means to logging 
+   notify-step - amount of stored items required for logger to react. 0 means no logging
    consumers - factories to notify when the storage is updated
    returns a map that contains:
      :storage - an atom to store items that can be used by factories directly
      :ware - a stored ware name
      :worker - an agent to send supply-msg"
   [ware notify-step & consumers]
-  (let [counter (atom 0 :validator #(>= % 0)),
-        worker-state {:storage counter,
-                    :ware ware,
-                    :notify-step notify-step,
-                    :consumers consumers}]
-    {:storage counter,
-     :ware ware,
+  (let [counter (atom 0 :validator #(>= % 0))
+        worker-state {:storage counter
+                      :ware ware
+                      :notify-step notify-step
+                      :consumers consumers}]
+    {:storage counter
+     :ware ware
      :worker (agent worker-state)}))
 
 (defn factory
@@ -31,21 +32,21 @@
    returns a map that contains:
      :worker - an agent to send notify-msg"
   [amount duration target-storage & ware-amounts]
-  (let [bill (apply hash-map ware-amounts),
-        buffer (reduce-kv (fn [acc k _] (assoc acc k 0)) 
-                          {} bill),
-        ;;a state of factory agent:
-        ;;  :amount - a number of items to produce per cycle
-        ;;  :duration - a duration of cylce 
+  (let [bill (apply hash-map ware-amounts)
+        buffer (reduce-kv (fn [acc k _] (assoc acc k 0))
+                          {} bill)
+        ;; a state of factory agent:
+        ;;  :produce-amount - a number of items to produce per cycle
+        ;;  :duration - a duration of cycle
         ;;  :target-storage - a storage to place products (via supply-msg to its worker)
         ;;  :bill - a map with ware names as keys and their amounts of values
         ;;     shows how many wares must be consumed to perform one production cycle
         ;;  :buffer - a map with similar structure as for :bill that shows how many wares are already collected;
-        ;;     it is the only mutable part. 
-        worker-state {:amount amount,
-                      :duration duration,
-                      :target-storage target-storage,
-                      :bill bill,
+        ;;     it is the only mutable part.
+        worker-state {:produce-amount amount
+                      :duration duration
+                      :target-storage target-storage
+                      :bill bill
                       :buffer buffer}]
     {:worker (agent worker-state)}))
 
@@ -54,88 +55,83 @@
    and with given cycle 'duration' in milliseconds
    returns Thread that must be run explicitly"
   [amount duration target-storage]
-  (new Thread 
-       (fn []
-         (Thread/sleep duration)
-         (send (target-storage :worker) supply-msg amount)
-         (recur))))
+  (doto
+    (Thread.
+      (fn loop-src []
+        (Thread/sleep duration)
+        (send (target-storage :worker) supply-msg amount)
+        (recur)))
+    (.setDaemon true)))
 
 (defn supply-msg
   "A message that can be sent to a storage worker to notify that the given 'amount' of wares should be added.
-   Adds the given 'amount' of ware to the storage and notifies all the registered factories about it 
+   Adds the given 'amount' of ware to the storage and notifies all the registered factories about it
    state - see code of 'storage' for structure"
   [state amount]
-  (swap! (state :storage) #(+ % amount))      ;update counter, could not fail  
-  (let [ware (state :ware),
-        cnt @(state :storage),                
-        notify-step (state :notify-step),
+  (swap! (state :storage) #(+ % amount))      ; update counter, could not fail
+  (let [ware (state :ware)
+        cnt @(state :storage)
+        notify-step (state :notify-step)
         consumers (state :consumers)]
-    ;;logging part, notify-step == 0 means no logging
+    ;; logging part, notify-step == 0 means no logging
     (when (and (> notify-step 0)
                (> (int (/ cnt notify-step))
                   (int (/ (- cnt amount) notify-step))))
-      (println (.format (new java.text.SimpleDateFormat "hh.mm.ss.SSS") (new java.util.Date)) 
-              "|" ware "amount: " cnt))
-    ;;factories notification part
+      (println (.format (java.text.SimpleDateFormat. "hh.mm.ss.SSS") (java.util.Date.))
+               "|" ware "amount:" cnt))
+    ;; factories notification part
     (when consumers
       (doseq [consumer (shuffle consumers)]
         (send (consumer :worker) notify-msg ware (state :storage) amount))))
-  state)                 ;worker itself is immutable, keeping configuration only
+  state)                 ; worker itself is immutable, keeping configuration only
+
+(defn- try-take!
+  "Atomically takes up to `n` items from `counter-atom`, never below zero. Returns actually taken count."
+  [counter-atom n]
+  (if (pos? n)
+    (loop []
+      (let [cur @counter-atom
+            take (long (min cur n))
+            new (- cur take)]
+        (if (compare-and-set! counter-atom cur new)
+          take
+          (recur))))
+    0))
+
+(defn- enough-resources?
+  "Checks if buffer has all required resources per bill."
+  [buffer bill]
+  (every? (fn [[ware need]]
+            (>= (get buffer ware 0) need))
+          bill))
 
 (defn notify-msg
-  "A message that can be sent to a factory worker to notify that the provided 'amount' of 'ware's are
-   just put to the 'storage-atom'."
-   ;; 'state' is for agent created in 'factory', see comments in its code for details
-   ;;The implementation should:
-   ;; - try to retrieve some items from the 'storage-atom' if necessary
-   ;; - if the retrieval is not successful, do not forget to handle validation exception correctly 
-   ;; - if the retrieval is successful, put wares into the internal ':buffer'
-   ;; - when there are enough wares of all types according to :bill, a new cycle must be started with given duratin;
-   ;;   after it finished all the wares must be removed from the internal ':buffer' and ':target-storage' must be notified  
-   ;;   with 'supply-msg'
-   ;; - return new agent state with possibly modified ':buffer' in any case!
   [state ware storage-atom amount]
-    (let [bill (:bill state)
-          buffer (:buffer state)]
-      ;; Check if this factory needs the notified ware
-      (if-let [needed (get bill ware)]
-        (let [current-in-buffer (get buffer ware 0)
-              still-needed (- needed current-in-buffer)]
-          (if (pos? still-needed)
-            ;; Try to take as much as we need from storage
-            (let [available @storage-atom
-                  take-amount (min still-needed available)]
-              (if (pos? take-amount)
-                (try
-                  ;; Attempt to take resources from storage
-                  (swap! storage-atom #(- % take-amount))
-                  ;; Update our buffer with taken resources
-                  (let [updated-buffer (assoc buffer ware (+ current-in-buffer take-amount))
-                        updated-state (assoc state :buffer updated-buffer)]
+  (let [{:keys [bill buffer produce-amount duration target-storage]} state]
+    (if-not (contains? bill ware)
+      state
+      (let [need (max 0 (- (bill ware) (get buffer ware 0)))
+            initial-pull (try
+                           (try-take! storage-atom (min need amount))
+                           (catch Exception _ 0))
+            buffer' (update buffer ware + initial-pull)
+            final-buffer (loop [buf buffer']
+                           (if (enough-resources? buf bill)
+                             (let [buf-after (reduce-kv (fn [b k need]
+                                                          (update b k - need))
+                                                        buf bill)
+                                   missing (max 0 (- (bill ware) (get buf-after ware 0)))
+                                   pulled (try
+                                            (try-take! storage-atom missing)
+                                            (catch Exception _ 0))
+                                   buf-next (update buf-after ware + pulled)]
+                               (Thread/sleep duration)
+                               (send (target-storage :worker) supply-msg produce-amount)
+                               (recur buf-next))
+                             buf))]
+        (assoc state :buffer final-buffer)))))
 
-                    ;; Check if we have enough resources for production
-                    (if (every? (fn [[resource required]]
-                                  (>= (get updated-buffer resource 0) required))
-                                bill)
-                      ;; Start production cycle
-                      (do
-                        (Thread/sleep (:duration updated-state))
-                        ;; Send produced items to target storage
-                        (send (:target-storage updated-state) :worker supply-msg (:amount updated-state))
-                        ;; Reset buffer after production
-                        (assoc updated-state :buffer (reduce-kv
-                                                       (fn [acc k _] (assoc acc k 0))
-                                                       {} bill)))
-                      updated-state))
-                  (catch IllegalStateException e
-                    ;; If storage update failed due to validation, keep current state
-                    state))
-                state))
-            state))
-        ;; If this factory doesn't need this ware, return state unchanged
-        state)))
-
-;;;
+;; storages and factories wiring
 (def safe-storage (storage "Safe" 1))
 (def safe-factory (factory 1 3000 safe-storage "Metal" 3))
 (def cuckoo-clock-storage (storage "Cuckoo-clock" 1))
@@ -149,18 +145,27 @@
 (def ore-storage (storage "Ore" 10 metal-factory gears-factory))
 (def ore-mine (source 2 1000 ore-storage))
 
-;;;runs sources and the whole process as the result
+;; runs sources and the whole process as the result
 (defn start []
   (.start ore-mine)
   (.start lumber-mill))
 
-;;;stopes running process
-;;;recomplile the code after it to reset all the process
+;; stops running process
+;; recompile the code after it to reset all the process
 (defn stop []
   (.stop ore-mine)
   (.stop lumber-mill))
 
-;;;This could be used to aquire errors from workers
-;;;(agent-error (gears-factory :worker))
-;;;(agent-error (metal-storage :worker))
-(start)
+;; This could be used to acquire errors from workers
+;; (agent-error (gears-factory :worker))
+;; (agent-error (metal-storage :worker))
+
+(defn -main
+  [& _]
+  (println "=== Starting ===")
+  (println "Producing")
+  (start)
+  (Thread/sleep 30000)
+  (println "=== Stopping ===")
+  (shutdown-agents)
+  (println "=== Complete ==="))
